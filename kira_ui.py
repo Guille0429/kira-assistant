@@ -1,15 +1,12 @@
 import os
-import json
 import math
 import time
 import asyncio
 import threading
 import datetime
-import subprocess
 import io
 import wave
-import urllib.parse
-import traceback
+import urllib.request
 from collections import deque
 import tkinter as tk
 import numpy as np
@@ -19,389 +16,187 @@ import keyboard
 import psutil
 import edge_tts
 import pygame
-from dotenv import load_dotenv
-from google import genai
-from google.genai import types
 
-# --- Rutas absolutas ---
+from kira_core import KiraBrain
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-ENV_PATH = os.path.join(BASE_DIR, ".env")
-CONFIG_PATH = os.path.join(BASE_DIR, "kira_config.json")
-LOG_PATH = os.path.join(BASE_DIR, "kira_error.log")
 AUDIO_TEMP = os.path.join(BASE_DIR, "kira_voz_temp.mp3")
-
-# --- Voz neuronal (edge-tts) ---
-# Opciones: "es-MX-DaliaNeural", "es-CO-SalomeNeural", "es-CO-GonzaloNeural", "es-ES-ElviraNeural"
 VOZ_NEURAL = "es-MX-DaliaNeural"
-
-# --- Parámetros de alcance y sensibilidad ---
-GANANCIA_VOZ = 2.8      # Multiplicador digital para voz suave (sube a 3.5 si sigues lejos)
-UMBRAL_MINIMO = 75      # Piso mínimo si el cuarto está en silencio total
+GANANCIA_VOZ = 3.4
+UMBRAL_MINIMO = 60
 
 pygame.mixer.init()
-
-def registrar_log(mensaje):
-    try:
-        with open(LOG_PATH, "a", encoding="utf-8") as f:
-            hora = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            f.write(f"[{hora}] {mensaje}\n")
-    except Exception:
-        pass
-
-CONFIG_DEFAULT = {
-    "usuario": "Guille",
-    "asistente": "Kira",
-    "modos": {
-        "gamer": {
-            "frase": "Modo gamer activado. Lanzando Fortnite. Buena suerte en la partida.",
-            "acciones": ["fortnite"]
-        },
-        "estudio": {
-            "frase": "Modo estudio activado. Abriendo Visual Studio Code y YouTube. A darle duro.",
-            "acciones": ["vscode", "youtube"]
-        },
-        "stream": {
-            "frase": "Modo stream activado. Preparando OBS Studio y YouTube.",
-            "acciones": ["obs", "youtube"]
-        }
-    }
-}
-
-def cargar_config():
-    if not os.path.exists(CONFIG_PATH):
-        guardar_config(CONFIG_DEFAULT)
-        return json.loads(json.dumps(CONFIG_DEFAULT))
-    try:
-        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception as e:
-        registrar_log(f"Error cargando config: {e}")
-        return json.loads(json.dumps(CONFIG_DEFAULT))
-
-def guardar_config(config):
-    try:
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(config, f, indent=4, ensure_ascii=False)
-    except Exception as e:
-        registrar_log(f"Error guardando config: {e}")
-
-load_dotenv(ENV_PATH)
-api_key = os.getenv("GEMINI_API_KEY", "").strip().strip('"').strip("'")
-client = genai.Client(api_key=api_key) if api_key else None
 
 COLORES = {
     "reposo": ("#00e5ff", "#0c4a6e", "EN ESPERA  •  DI 'KIRA'"),
     "escuchando": ("#ff2e63", "#881337", "ESCUCHANDO..."),
     "pensando": ("#ffb703", "#78350f", "PROCESANDO..."),
     "hablando": ("#00f59b", "#065f46", "HABLANDO..."),
+    "speedtest": ("#38bdf8", "#0284c7", "TEST DE VELOCIDAD"),
 }
-
 BG_COLOR = "#060913"
-BORDER_IDLE = "#162238"
 
 class KiraApp:
     def __init__(self, root):
         self.root = root
-        self.config = cargar_config()
+        self.brain = KiraBrain()
         self.voz_lock = threading.Lock()
         self.detener_voz = False
-        self.umbral_mic = 140  # Se recalibra automáticamente al iniciar
+        self.umbral_mic = 110
+        self.estado = "reposo"
+        self.ocupado = False
+        self.visible = True
+        self.escucha_activa = True
+        self.fase = 0.0
+        self.ultima_fue_pregunta = False
 
-        self.root.title(self.config["asistente"].upper())
-        self.root.geometry("350x440")
+        # Velocímetro en el aura
+        self.speedtest_activo = False
+        self.speedtest_valor = 0.0
+        self.speedtest_fase = ""
+        self.speedtest_ping = 0
+        self.speedtest_down = 0.0
+        self.speedtest_up = 0.0
+
+        self.root.title("KIRA")
+        self.root.geometry("340x420")
         self.root.configure(bg=BG_COLOR)
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         self.root.attributes("-alpha", 0.94)
 
-        self._offset_x = 0
-        self._offset_y = 0
-        self.estado = "reposo"
-        self.ocupado = False
-        self.visible = True
-        self.fase = 0.0
-        self.escucha_activa = True
+        self.frame = tk.Frame(root, bg=BG_COLOR, highlightbackground="#0c4a6e", highlightthickness=1)
+        self.frame.pack(fill="both", expand=True, padx=1, pady=1)
 
-        # Modelo principal rápido (con respaldo a 2.5-flash)
-        self.modelo_actual = "gemini-3.1-flash-lite"
-        self.chat = self._crear_chat(self.modelo_actual)
-
-        # --- Marco exterior luminoso ---
-        self.frame_borde = tk.Frame(root, bg=BG_COLOR, highlightbackground=COLORES["reposo"][1], highlightthickness=1)
-        self.frame_borde.pack(fill="both", expand=True, padx=1, pady=1)
-
-        # --- Barra superior ---
-        self.top_bar = tk.Frame(self.frame_borde, bg=BG_COLOR)
-        self.top_bar.pack(fill="x", padx=14, pady=(12, 0))
-
-        self.lbl_stats = tk.Label(
-            self.top_bar, text="CPU --%  |  RAM --%", font=("Consolas", 8),
-            fg="#475569", bg=BG_COLOR
-        )
+        top = tk.Frame(self.frame, bg=BG_COLOR)
+        top.pack(fill="x", padx=12, pady=(10, 0))
+        self.lbl_stats = tk.Label(top, text="CPU --% | RAM --%", font=("Consolas", 8), fg="#475569", bg=BG_COLOR)
         self.lbl_stats.pack(side="left")
 
-        self.btn_cerrar = tk.Label(
-            self.top_bar, text="×", font=("Segoe UI", 14, "bold"),
-            fg="#475569", bg=BG_COLOR, cursor="hand2"
-        )
-        self.btn_cerrar.pack(side="right")
-        self.btn_cerrar.bind("<Button-1>", lambda e: self.cerrar_app())
-        self.btn_cerrar.bind("<Enter>", lambda e: self.btn_cerrar.config(fg="#ff2e63"))
-        self.btn_cerrar.bind("<Leave>", lambda e: self.btn_cerrar.config(fg="#475569"))
+        btn_x = tk.Label(top, text="×", font=("Segoe UI", 14, "bold"), fg="#475569", bg=BG_COLOR, cursor="hand2")
+        btn_x.pack(side="right")
+        btn_x.bind("<Button-1>", lambda e: self.cerrar())
 
-        self.btn_ocultar = tk.Label(
-            self.top_bar, text="—", font=("Segoe UI", 11, "bold"),
-            fg="#475569", bg=BG_COLOR, cursor="hand2"
-        )
-        self.btn_ocultar.pack(side="right", padx=(0, 10))
-        self.btn_ocultar.bind("<Button-1>", lambda e: self.alternar_visibilidad())
-        self.btn_ocultar.bind("<Enter>", lambda e: self.btn_ocultar.config(fg="#00e5ff"))
-        self.btn_ocultar.bind("<Leave>", lambda e: self.btn_ocultar.config(fg="#475569"))
+        btn_min = tk.Label(top, text="—", font=("Segoe UI", 11, "bold"), fg="#475569", bg=BG_COLOR, cursor="hand2")
+        btn_min.pack(side="right", padx=(0, 8))
+        btn_min.bind("<Button-1>", lambda e: self.alternar_visibilidad())
 
-        # --- Título ---
-        titulo_espaciado = "  ".join(self.config["asistente"].upper())
-        self.lbl_titulo = tk.Label(
-            self.frame_borde, text=titulo_espaciado, font=("Segoe UI", 15, "bold"),
-            fg="#f1f5f9", bg=BG_COLOR
-        )
-        self.lbl_titulo.pack(pady=(2, 0))
+        tk.Label(self.frame, text="K  I  R  A", font=("Segoe UI", 15, "bold"), fg="#f1f5f9", bg=BG_COLOR).pack(pady=(2, 0))
 
-        # --- Lienzo del Orbe ---
-        self.canvas = tk.Canvas(
-            self.frame_borde, width=280, height=250, bg=BG_COLOR, highlightthickness=0
-        )
+        self.canvas = tk.Canvas(self.frame, width=280, height=240, bg=BG_COLOR, highlightthickness=0)
         self.canvas.pack()
-        self.canvas.bind("<Button-1>", lambda e: self.lanzar_activacion_manual())
-        self.canvas.bind("<Button-3>", self.iniciar_arrastre)
-        self.canvas.bind("<B3-Motion>", self.mover_ventana)
+        self.canvas.bind("<Button-1>", lambda e: self.activar_manual())
 
-        # --- Etiqueta de estado ---
-        self.lbl_estado = tk.Label(
-            self.frame_borde, text=COLORES["reposo"][2], font=("Consolas", 9, "bold"),
-            fg=COLORES["reposo"][0], bg=BG_COLOR
-        )
+        self.lbl_estado = tk.Label(self.frame, text=COLORES["reposo"][2], font=("Consolas", 9, "bold"), fg="#00e5ff", bg=BG_COLOR)
         self.lbl_estado.pack(pady=(0, 4))
 
-        # --- Ecualizador ---
-        self.eq_canvas = tk.Canvas(
-            self.frame_borde, width=160, height=22, bg=BG_COLOR, highlightthickness=0
-        )
-        self.eq_canvas.pack(pady=(0, 6))
-
-        # --- Subtítulos ---
-        msg_inicial = f"Calibrando micrófono...\nDi '{self.config['asistente']}' para empezar."
-        if not api_key:
-            msg_inicial = "Falta GEMINI_API_KEY en el archivo .env"
         self.lbl_texto = tk.Label(
-            self.frame_borde, text=msg_inicial,
-            font=("Segoe UI", 9), fg="#94a3b8", bg=BG_COLOR,
-            wraplength=300, justify="center", height=3
+            self.frame, text="Iniciando sistemas...", font=("Segoe UI", 9),
+            fg="#94a3b8", bg=BG_COLOR, wraplength=290, justify="center", height=3
         )
-        self.lbl_texto.pack(pady=(0, 12))
+        self.lbl_texto.pack(pady=(0, 10))
 
-        for widget in (self.frame_borde, self.top_bar, self.lbl_stats, self.lbl_titulo, self.lbl_estado, self.lbl_texto):
-            widget.bind("<Button-1>", self.iniciar_arrastre)
-            widget.bind("<B1-Motion>", self.mover_ventana)
+        for w in (self.frame, top, self.lbl_stats, self.lbl_estado, self.lbl_texto):
+            w.bind("<Button-1>", self._start_drag)
+            w.bind("<B1-Motion>", self._drag)
 
-        keyboard.add_hotkey("f8", self.lanzar_activacion_manual)
+        keyboard.add_hotkey("f8", self.activar_manual)
         keyboard.add_hotkey("f9", self.alternar_visibilidad)
 
         self.animar()
         self.actualizar_stats()
-        threading.Thread(target=self._iniciar_sistemas, daemon=True).start()
+        threading.Thread(target=self._arranque, daemon=True).start()
 
-    def _iniciar_sistemas(self):
-        self._calibrar_microfono()
-        threading.Thread(target=self.bucle_escucha_continua, daemon=True).start()
-        self.hablar(f"{self.config['asistente']} en línea. Hola {self.config['usuario']}.")
+    def _start_drag(self, e):
+        self._ox, self._oy = e.x_root - self.root.winfo_x(), e.y_root - self.root.winfo_y()
 
-    def _calibrar_microfono(self, fs=16000, duracion=1.0):
-        """Mide el ruido de fondo durante 1 segundo y ajusta el umbral automáticamente."""
-        try:
-            muestras = int(fs * duracion)
-            grabacion = sd.rec(muestras, samplerate=fs, channels=1, dtype='int16')
-            sd.wait()
-            ruido_base = np.abs(grabacion).mean()
-            # Ajusta un poco por encima del ambiente para detectar voz suave sin falsos positivos
-            self.umbral_mic = max(UMBRAL_MINIMO, int(ruido_base * 1.9 + 25))
-            print(f"🎙️ Micrófono calibrado | Ruido base: {ruido_base:.1f} | Umbral activo: {self.umbral_mic}")
-            self.cambiar_estado("reposo", f"Listo (alcance optimizado).\nDi '{self.config['asistente']}' o presiona F8.")
-        except Exception as e:
-            registrar_log(f"Error calibrando micrófono: {e}")
+    def _drag(self, e):
+        self.root.geometry(f"+{e.x_root - self._ox}+{e.y_root - self._oy}")
 
-    def _obtener_system_prompt(self):
-        return (
-            f"Eres {self.config['asistente']}, el asistente personal de voz inteligente de {self.config['usuario']}. "
-            "Responde siempre en español de forma natural, con actitud cool, directa y breve "
-            "(máximo 2 oraciones cortas). No uses asteriscos, emojis ni formato Markdown "
-            "porque tu respuesta se va a leer en voz alta."
-        )
-
-    def _crear_chat(self, modelo):
-        if not client:
-            return None
-        try:
-            return client.chats.create(
-                model=modelo,
-                config=types.GenerateContentConfig(
-                    system_instruction=self._obtener_system_prompt(),
-                    temperature=0.7,
-                ),
-            )
-        except Exception as e:
-            registrar_log(f"Error creando chat ({modelo}): {e}")
-            return None
-
-    def cerrar_app(self):
+    def cerrar(self):
         self.escucha_activa = False
-        try:
-            pygame.mixer.quit()
-        except Exception:
-            pass
+        try: keyboard.unhook_all()
+        except Exception: pass
+        try: pygame.mixer.quit()
+        except Exception: pass
         os._exit(0)
 
     def alternar_visibilidad(self, mostrar=None):
-        def _accion():
+        def _do():
             self.visible = (not self.visible) if mostrar is None else mostrar
-            if self.visible:
-                self.root.deiconify()
-                self.root.attributes("-topmost", True)
-            else:
-                self.root.withdraw()
-        self.root.after(0, _accion)
-
-    def iniciar_arrastre(self, event):
-        self._offset_x = event.x_root - self.root.winfo_x()
-        self._offset_y = event.y_root - self.root.winfo_y()
-
-    def mover_ventana(self, event):
-        x = event.x_root - self._offset_x
-        y = event.y_root - self._offset_y
-        self.root.geometry(f"+{x}+{y}")
+            self.root.deiconify() if self.visible else self.root.withdraw()
+        self.root.after(0, _do)
 
     def actualizar_stats(self):
         if self.visible:
-            cpu = psutil.cpu_percent(interval=None)
-            ram = psutil.virtual_memory().percent
-            self.lbl_stats.config(text=f"CPU {cpu:4.1f}%  |  RAM {ram:4.1f}%")
+            self.lbl_stats.config(text=f"CPU {psutil.cpu_percent():4.1f}% | RAM {psutil.virtual_memory().percent:4.1f}%")
         self.root.after(2000, self.actualizar_stats)
 
-    def cambiar_estado(self, nuevo_estado, mensaje=None):
-        def actualizar():
-            self.estado = nuevo_estado
-            color, brillo, etiqueta = COLORES[nuevo_estado]
-            if nuevo_estado == "reposo":
-                etiqueta = f"EN ESPERA  •  DI '{self.config['asistente'].upper()}'"
-            self.lbl_estado.config(text=etiqueta, fg=color)
-            self.frame_borde.config(highlightbackground=brillo)
-            if mensaje is not None:
-                self.lbl_texto.config(text=mensaje)
-        self.root.after(0, actualizar)
+    def cambiar_estado(self, est, msg=None):
+        def _do():
+            self.estado = est
+            c, b, etq = COLORES[est]
+            self.lbl_estado.config(text=etq, fg=c)
+            self.frame.config(highlightbackground=b)
+            if msg is not None:
+                self.lbl_texto.config(text=msg)
+        self.root.after(0, _do)
 
     def animar(self):
         if self.visible:
             self.canvas.delete("all")
-            self.eq_canvas.delete("all")
+            if self.estado == "speedtest":
+                cx, cy, r = 140, 125, 80
+                prog = min(max(self.speedtest_valor / 150.0, 0.0), 1.0)
+                self.canvas.create_arc(cx-r, cy-r, cx+r, cy+r, start=210, extent=-240, style="arc", outline="#1e293b", width=12)
+                col = "#ffb703" if self.speedtest_fase == "PING" else ("#00f59b" if self.speedtest_fase == "BAJADA" else "#00e5ff")
+                if prog > 0:
+                    self.canvas.create_arc(cx-r, cy-r, cx+r, cy+r, start=210, extent=-240*prog, style="arc", outline=col, width=12)
+                ang = math.radians(210 - 240*prog)
+                self.canvas.create_line(cx, cy, cx + math.cos(ang)*(r-14), cy - math.sin(ang)*(r-14), fill="#f8fafc", width=3)
+                txt = f"{self.speedtest_ping} ms" if self.speedtest_fase == "PING" else f"{self.speedtest_valor:.1f}"
+                self.canvas.create_text(cx, cy+34, text=txt, fill="#f8fafc", font=("Consolas", 18, "bold"))
+                self.canvas.create_text(cx, cy+54, text=self.speedtest_fase, fill=col, font=("Consolas", 8, "bold"))
+                self.root.after(40, self.animar)
+                return
 
-            cx, cy = 140, 125
-            color, brillo, _ = COLORES[self.estado]
-
-            if self.estado == "reposo":
-                self.fase += 0.05
-                pulso = math.sin(self.fase) * 4
-                r_base = 58 + pulso
-                vel_giro = 22
-            elif self.estado == "escuchando":
-                self.fase += 0.20
-                pulso = math.sin(self.fase) * 11
-                r_base = 62 + pulso
-                vel_giro = 75
-            elif self.estado == "pensando":
-                self.fase += 0.16
-                pulso = math.sin(self.fase * 2) * 4
-                r_base = 60 + pulso
-                vel_giro = 110
-            else:
-                self.fase += 0.28
-                pulso = abs(math.sin(self.fase)) * 12
-                r_base = 60 + pulso
-                vel_giro = 60
-
-            r_ticks = r_base + 30
-            ang_base_ticks = -self.fase * 15
-            for i in range(12):
-                ang = math.radians(ang_base_ticks + i * 30)
-                x1 = cx + math.cos(ang) * (r_ticks - 5)
-                y1 = cy + math.sin(ang) * (r_ticks - 5)
-                x2 = cx + math.cos(ang) * (r_ticks + 2)
-                y2 = cy + math.sin(ang) * (r_ticks + 2)
-                self.canvas.create_line(x1, y1, x2, y2, fill=brillo, width=2)
-
-            self.canvas.create_oval(
-                cx - r_base - 22, cy - r_base - 22,
-                cx + r_base + 22, cy + r_base + 22,
-                outline=BORDER_IDLE, width=1
-            )
-            self.canvas.create_oval(
-                cx - r_base - 8, cy - r_base - 8,
-                cx + r_base + 8, cy + r_base + 8,
-                outline=brillo, width=4
-            )
-
-            angulo = (self.fase * vel_giro) % 360
-            for offset, ext, grosor in ((0, 80, 3), (120, 60, 2), (240, 80, 3)):
-                self.canvas.create_arc(
-                    cx - r_base - 15, cy - r_base - 15,
-                    cx + r_base + 15, cy + r_base + 15,
-                    start=angulo + offset, extent=ext, style="arc",
-                    outline=color, width=grosor
-                )
-
-            self.canvas.create_oval(
-                cx - r_base, cy - r_base,
-                cx + r_base, cy + r_base,
-                outline=color, width=2
-            )
-
-            r_nuc_ext = r_base * 0.56
-            r_nuc_int = r_base * 0.34
-            self.canvas.create_oval(
-                cx - r_nuc_ext, cy - r_nuc_ext,
-                cx + r_nuc_ext, cy + r_nuc_ext,
-                fill=brillo, outline=color, width=1
-            )
-            self.canvas.create_oval(
-                cx - r_nuc_int, cy - r_nuc_int,
-                cx + r_nuc_int, cy + r_nuc_int,
-                fill=color, outline=""
-            )
-
-            num_barras = 15
-            ancho_barra = 6
-            espacio = 4
-            x_inicio = (160 - (num_barras * (ancho_barra + espacio) - espacio)) / 2
-            for i in range(num_barras):
-                if self.estado in ("escuchando", "hablando"):
-                    altura = 4 + abs(math.sin(self.fase * 1.4 + i * 0.6)) * 16
-                elif self.estado == "pensando":
-                    altura = 4 + abs(math.sin(self.fase * 2.0 + i * 0.9)) * 8
-                else:
-                    altura = 3
-                x1 = x_inicio + i * (ancho_barra + espacio)
-                y1 = 11 - altura / 2
-                y2 = 11 + altura / 2
-                self.eq_canvas.create_rectangle(x1, y1, x1 + ancho_barra, y2, fill=color, outline="")
-
+            cx, cy = 140, 120
+            c, b, _ = COLORES[self.estado]
+            self.fase += {"reposo": 0.05, "escuchando": 0.2, "pensando": 0.16, "hablando": 0.28}[self.estado]
+            r = 58 + math.sin(self.fase) * (4 if self.estado == "reposo" else 10)
+            self.canvas.create_oval(cx-r-10, cy-r-10, cx+r+10, cy+r+10, outline=b, width=3)
+            ang = (self.fase * 50) % 360
+            for off in (0, 120, 240):
+                self.canvas.create_arc(cx-r-16, cy-r-16, cx+r+16, cy+r+16, start=ang+off, extent=70, style="arc", outline=c, width=3)
+            self.canvas.create_oval(cx-r, cy-r, cx+r, cy+r, outline=c, width=2)
+            self.canvas.create_oval(cx-r*0.4, cy-r*0.4, cx+r*0.4, cy+r*0.4, fill=c, outline="")
         self.root.after(40, self.animar)
 
-    async def _generar_mp3(self, texto):
-        com = edge_tts.Communicate(texto, VOZ_NEURAL, rate="+2%", pitch="+0Hz")
-        await com.save(AUDIO_TEMP)
+    def _arranque(self):
+        self.cambiar_estado("pensando", "Calibrando micrófono...")
+        try:
+            g = sd.rec(16000, samplerate=16000, channels=1, dtype='int16')
+            sd.wait()
+            self.umbral_mic = max(UMBRAL_MINIMO, int(np.abs(g).mean() * 1.55 + 15))
+        except Exception:
+            pass
+        h = datetime.datetime.now().hour
+        saludo = "Buenos días" if 5 <= h < 12 else ("Buenas tardes" if 12 <= h < 19 else "Buenas noches")
+        if self.brain.hay_internet():
+            self.hablar(f"{saludo}. Sistemas en línea y lista. ¿En qué te ayudo hoy?")
+        else:
+            self.hablar(f"{saludo}. Sistemas en línea, pero sin internet.")
+        threading.Thread(target=self._bucle_escucha, daemon=True).start()
 
-    def hablar(self, texto):
+    async def _tts(self, texto):
+        h = datetime.datetime.now().hour
+        rate = "-3%" if (h >= 22 or h < 6) else "+2%"
+        await edge_tts.Communicate(texto, VOZ_NEURAL, rate=rate).save(AUDIO_TEMP)
+
+    def hablar(self, texto, volver=True):
         if not texto:
             return
-        print(f"🔊 {self.config['asistente']}: {texto}")
+        self.ultima_fue_pregunta = texto.strip().endswith("?")
         self.cambiar_estado("hablando", texto)
         self.detener_voz = False
         with self.voz_lock:
@@ -409,300 +204,141 @@ class KiraApp:
                 if pygame.mixer.music.get_busy():
                     pygame.mixer.music.stop()
                 pygame.mixer.music.unload()
-
-                asyncio.run(self._generar_mp3(texto))
-
+                asyncio.run(self._tts(texto))
                 pygame.mixer.music.load(AUDIO_TEMP)
                 pygame.mixer.music.play()
                 while pygame.mixer.music.get_busy() and not self.detener_voz:
                     time.sleep(0.04)
                 pygame.mixer.music.stop()
                 pygame.mixer.music.unload()
-            except Exception as e:
-                registrar_log(f"Error TTS neuronal: {e}")
+            finally:
+                if volver and not self.ocupado:
+                    self.cambiar_estado("reposo", "Di 'Kira' o presiona F8.")
 
-    def _grabar_audio(self, fs=16000, max_seg=5, silencio_corte=0.6, respetar_ocupado=False):
-        """Grabación rápida (60 ms) con buffer previo (pre-roll) para no cortar sílabas."""
-        bloque = int(fs * 0.06)
-        pre_buffer = deque(maxlen=5)  # Guarda los últimos ~300 ms antes de detectar voz
-        chunks = []
-        hablo = False
-        silencios = 0
-        max_bloques = int(max_seg / 0.06)
-        bloques_corte = int(silencio_corte / 0.06)
-
-        try:
-            with sd.InputStream(samplerate=fs, channels=1, dtype='int16', blocksize=bloque) as stream:
-                for _ in range(max_bloques):
-                    if not self.escucha_activa or (respetar_ocupado and self.ocupado):
-                        return None
-                    data, _ = stream.read(bloque)
-                    energia = np.abs(data).mean()
-
-                    if energia > self.umbral_mic:
-                        if not hablo:
-                            hablo = True
-                            chunks.extend(list(pre_buffer))  # Añade el inicio de la palabra
-                        silencios = 0
-                        chunks.append(data.copy())
-                    elif hablo:
-                        chunks.append(data.copy())
-                        silencios += 1
-                        if silencios >= bloques_corte:
-                            break
-                    else:
-                        pre_buffer.append(data.copy())
-        except Exception as e:
-            registrar_log(f"Error de micrófono: {e}")
+    def _grabar(self, max_seg=5, corte=0.6):
+        bloque = 960
+        pre, chunks = deque(maxlen=6), []
+        hablo, sil = False, 0
+        with sd.InputStream(samplerate=16000, channels=1, dtype='int16', blocksize=bloque) as s:
+            for _ in range(int(max_seg / 0.06)):
+                if not self.escucha_activa:
+                    return None
+                d, _ = s.read(bloque)
+                if np.abs(d).mean() > self.umbral_mic:
+                    if not hablo:
+                        hablo = True
+                        chunks.extend(list(pre))
+                    sil = 0
+                    chunks.append(d.copy())
+                elif hablo:
+                    chunks.append(d.copy())
+                    sil += 1
+                    if sil >= int(corte / 0.06):
+                        break
+                else:
+                    pre.append(d.copy())
+        if not hablo:
             return None
+        return np.clip(np.concatenate(chunks).astype(np.float32) * GANANCIA_VOZ, -32768, 32767).astype(np.int16)
 
-        if not hablo or not chunks:
-            return None
-
-        audio = np.concatenate(chunks, axis=0)
-        # Pre-amplificación digital (boost) con recorte seguro para voz suave
-        audio_amp = np.clip(audio.astype(np.float32) * GANANCIA_VOZ, -32768, 32767).astype(np.int16)
-        return audio_amp
-
-    def _transcribir(self, audio, fs=16000):
-        buffer = io.BytesIO()
-        with wave.open(buffer, 'wb') as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(fs)
-            wf.writeframes(audio.tobytes())
-        buffer.seek(0)
-
+    def _transcribir(self, audio):
+        buf = io.BytesIO()
+        with wave.open(buf, 'wb') as wf:
+            wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(16000); wf.writeframes(audio.tobytes())
+        buf.seek(0)
         r = sr.Recognizer()
-        with sr.AudioFile(buffer) as source:
-            audio_data = r.record(source)
-            try:
-                return r.recognize_google(audio_data, language="es-CO")
-            except (sr.UnknownValueError, sr.RequestError):
-                return ""
+        with sr.AudioFile(buf) as src:
+            try: return r.recognize_google(r.record(src), language="es-CO")
+            except Exception: return ""
 
-    def _sesion_conversacion(self, orden_inicial=""):
-        """Mantiene la charla activa sin repetir 'Kira' en cada turno."""
+    def _bucle_escucha(self):
+        claves = ("kira", "quira", "kiera", "cira", "tira", "gira", "sira")
+        while self.escucha_activa:
+            if self.ocupado or self.speedtest_activo:
+                sd.sleep(100); continue
+            a = self._grabar(max_seg=4, corte=0.55)
+            if a is None: continue
+            t = self._transcribir(a).lower()
+            clave = next((c for c in claves if c in t), None)
+            if clave:
+                orden = t.split(clave, 1)[1].strip(" ,.!?")
+                self._sesion(orden)
+
+    def activar_manual(self):
+        if self.estado == "hablando":
+            self.detener_voz = True; return
+        if not self.ocupado and not self.speedtest_activo:
+            threading.Thread(target=self._sesion, args=("",), daemon=True).start()
+
+    def _sesion(self, orden=""):
         self.ocupado = True
-        palabras_salida = ("gracias", "listo", "chao", "adiós", "adios", "eso es todo", "nada más", "nada mas")
         try:
-            orden = orden_inicial
             if not orden:
                 self.alternar_visibilidad(True)
-                self.hablar(f"Dime, {self.config['usuario']}.")
-
+                self.hablar("Te escucho, ¿qué necesitas?", volver=False)
             while self.escucha_activa:
                 if not orden:
-                    self.cambiar_estado("escuchando", "Te escucho... (habla sin decir Kira)")
-                    audio = self._grabar_audio(max_seg=6, silencio_corte=0.65)
-                    if audio is None:
-                        break
+                    self.cambiar_estado("escuchando", "Espero tu respuesta..." if self.ultima_fue_pregunta else "Te escucho...")
+                    a = self._grabar(max_seg=12 if self.ultima_fue_pregunta else 6, corte=0.7)
+                    if a is None: break
                     self.cambiar_estado("pensando", "Entendiendo...")
-                    orden = self._transcribir(audio)
-                    if not orden:
-                        break
-
-                print(f"🗣️ Tú: {orden}")
-                low = orden.lower().strip(" ,.!?")
-                if any(p == low or low.startswith(p + " ") for p in palabras_salida):
-                    self.hablar("Con gusto. Aquí estoy si me necesitas.")
-                    break
-
-                seguir = self.ejecutar_comando(orden)
-                if not seguir:
-                    break
-
+                    orden = self._transcribir(a)
+                    if not orden: break
+                low = orden.lower()
+                if any(p in low for p in ("chao", "adiós", "adios", "gracias", "nada más")):
+                    self.hablar("Con gusto, aquí estoy.", volver=False); break
+                if any(p in low for p in ("escóndete", "ocúltate", "minimiza", "no estorbes")):
+                    self.hablar("Me oculto.", volver=False); self.alternar_visibilidad(False); break
+                if any(p in low for p in ("mide el internet", "velocidad de internet", "test de velocidad", "speedtest")):
+                    self._speedtest(); break
+                resp = self.brain.preguntar(orden)
+                self.hablar(resp, volver=False)
                 orden = ""
         finally:
             self.ocupado = False
-            self.cambiar_estado("reposo")
+            self.ultima_fue_pregunta = False
+            if not self.speedtest_activo:
+                self.cambiar_estado("reposo")
 
-    def bucle_escucha_continua(self):
-        print(f"🎤 Escucha continua activa. Di '{self.config['asistente']}'...")
-        palabras_clave = (self.config["asistente"].lower(), "kira", "quira", "kiera", "cira")
-        while self.escucha_activa:
-            if self.ocupado:
-                sd.sleep(100)
-                continue
-            audio = self._grabar_audio(max_seg=4, silencio_corte=0.55, respetar_ocupado=True)
-            if audio is None or self.ocupado:
-                continue
-            texto = self._transcribir(audio)
-            if not texto:
-                continue
-            print(f"👂 Fondo: {texto}")
-            low = texto.lower()
-            clave = next((p for p in palabras_clave if p in low), None)
-            if clave:
-                partes = low.split(clave, 1)
-                orden = partes[1].strip(" ,.!?") if len(partes) > 1 else ""
-                self._sesion_conversacion(orden)
-
-    def lanzar_activacion_manual(self):
-        if self.estado == "hablando":
-            self.detener_voz = True
-            return
-        if self.ocupado:
-            return
-        threading.Thread(target=self._sesion_conversacion, args=("",), daemon=True).start()
-
-    def _ejecutar_accion(self, accion):
-        if accion == "fortnite":
-            os.system("start com.epicgames.launcher://apps/fn%3A4fe75bbc5a674f4f9b356b5c90567da5%3AFortnite?action=launch&silent=true")
-        elif accion == "obs":
-            obs_path = r"C:\Program Files\obs-studio\bin\64bit\obs64.exe"
-            if os.path.exists(obs_path):
-                subprocess.Popen([obs_path], cwd=os.path.dirname(obs_path))
-        elif accion == "vscode":
-            os.system("code")
-        elif accion == "youtube":
-            os.system("start https://www.youtube.com")
-        elif accion == "steam":
-            os.system("start steam://open/main")
-
-    def consultar_ia(self, pregunta):
-        if not client:
-            return "Falta tu clave GEMINI_API_KEY en el archivo .env."
-
-        ultimo_error = ""
-        for modelo in ("gemini-3.1-flash-lite", "gemini-2.5-flash"):
+    def _speedtest(self):
+        self.speedtest_activo = True
+        self.hablar("Iniciando velocímetro.", volver=False)
+        def run():
             try:
-                if self.chat is None or modelo != self.modelo_actual:
-                    self.modelo_actual = modelo
-                    self.chat = self._crear_chat(modelo)
-                resp = self.chat.send_message(pregunta)
-                return resp.text.strip()
-            except Exception as e:
-                ultimo_error = str(e)
-                registrar_log(f"Error API ({modelo}): {ultimo_error}\n{traceback.format_exc()}")
+                self.speedtest_fase, self.speedtest_valor = "PING", 0.0
+                self.cambiar_estado("speedtest", "Midiendo ping...")
+                t0 = time.perf_counter()
+                with urllib.request.urlopen(urllib.request.Request("https://speed.cloudflare.com/__down?bytes=0", headers={"User-Agent": "Kira"}), timeout=5) as r:
+                    r.read()
+                self.speedtest_ping = int((time.perf_counter() - t0) * 1000)
 
-        return f"Error de nube: {ultimo_error[:110]}"
+                self.speedtest_fase = "BAJADA"
+                tot, t1 = 0, time.perf_counter()
+                with urllib.request.urlopen(urllib.request.Request("https://speed.cloudflare.com/__down?bytes=15000000", headers={"User-Agent": "Kira"}), timeout=15) as r:
+                    while (ch := r.read(131072)):
+                        tot += len(ch)
+                        self.speedtest_valor = (tot * 8) / (max(time.perf_counter() - t1, 0.05) * 1e6)
+                        self.cambiar_estado("speedtest", f"Ping {self.speedtest_ping} ms | ↓ {self.speedtest_valor:.1f} Mbps")
+                self.speedtest_down = self.speedtest_valor
 
-    def ejecutar_comando(self, comando_original):
-        if not comando_original:
-            return False
-
-        comando = comando_original.lower()
-        self.cambiar_estado("pensando", f"Tú: \"{comando_original}\"")
-
-        # --- Autoguardado: Cambiar nombre de usuario ---
-        if "cambia mi nombre a " in comando or "cámbiame el nombre a " in comando or "llámame " in comando:
-            for prefijo in ("cambia mi nombre a ", "cámbiame el nombre a ", "llámame "):
-                if prefijo in comando:
-                    nuevo_nombre = comando_original[comando.index(prefijo) + len(prefijo):].strip(" .!?").title()
-                    if nuevo_nombre:
-                        self.config["usuario"] = nuevo_nombre
-                        guardar_config(self.config)
-                        self.chat = self._crear_chat(self.modelo_actual)
-                        self.hablar(f"Listo, guardado. A partir de ahora te llamaré {nuevo_nombre}.")
-                        return True
-
-        # --- Autoguardado: Crear un nuevo modo ---
-        if "crea el modo " in comando or "agrega el modo " in comando or "crear modo " in comando:
-            for prefijo in ("crea el modo ", "agrega el modo ", "crear modo "):
-                if prefijo in comando:
-                    nombre_modo = comando.split(prefijo, 1)[1].strip(" .!?")
-                    if nombre_modo:
-                        self.config["modos"][nombre_modo] = {
-                            "frase": f"Modo {nombre_modo} activado. Todo listo.",
-                            "acciones": []
-                        }
-                        guardar_config(self.config)
-                        self.hablar(f"Listo, guardé el modo {nombre_modo}. Puedes añadirle apps en kira_config.json.")
-                        return True
-
-        # --- Activar modos guardados ---
-        for nombre_modo, datos_modo in self.config.get("modos", {}).items():
-            if f"modo {nombre_modo}" in comando:
-                self.hablar(datos_modo.get("frase", f"Modo {nombre_modo} activado."))
-                for acc in datos_modo.get("acciones", []):
-                    self._ejecutar_accion(acc)
-                return False
-
-        # --- Visibilidad ---
-        if "escóndete" in comando or "ocúltate" in comando or "minimiza" in comando:
-            self.hablar("Entrando en modo sigilo.")
-            self.alternar_visibilidad(False)
-            return False
-        elif "muéstrate" in comando or "aparece" in comando:
-            self.alternar_visibilidad(True)
-            self.hablar("Aquí estoy, listo.")
-            return True
-
-        # --- Sistema y Apps ---
-        elif "hora" in comando:
-            hora = datetime.datetime.now().strftime("%I:%M %p")
-            self.hablar(f"Son las {hora}.")
-            return True
-
-        elif "estado" in comando or "rendimiento" in comando or "recursos" in comando:
-            cpu = psutil.cpu_percent(interval=0.4)
-            ram = psutil.virtual_memory().percent
-            self.hablar(f"Procesador al {cpu} por ciento y memoria RAM al {ram} por ciento.")
-            return True
-
-        elif "steam" in comando:
-            self.hablar("Abriendo Steam. ¿A qué vamos a jugar?")
-            self._ejecutar_accion("steam")
-            return True
-
-        elif "obs" in comando:
-            self.hablar("Ejecutando OBS Studio.")
-            self._ejecutar_accion("obs")
-            return False
-
-        elif "fortnite" in comando:
-            self.hablar("Iniciando Fortnite. Buena suerte en la partida.")
-            self._ejecutar_accion("fortnite")
-            return False
-
-        elif "youtube" in comando:
-            self.hablar("Abriendo YouTube.")
-            self._ejecutar_accion("youtube")
-            return True
-
-        elif "busca " in comando or "buscar " in comando:
-            termino = comando.split("busca", 1)[1].replace("r ", "", 1).strip()
-            self.hablar(f"Buscando {termino} en Google.")
-            url = f"https://www.google.com/search?q={urllib.parse.quote(termino)}"
-            os.system(f"start {url}")
-            return True
-
-        # --- Controles multimedia ---
-        elif "sube el volumen" in comando or "más volumen" in comando:
-            for _ in range(5):
-                keyboard.send("volume up")
-            self.hablar("Subiendo el volumen.")
-            return True
-
-        elif "baja el volumen" in comando or "menos volumen" in comando:
-            for _ in range(5):
-                keyboard.send("volume down")
-            self.hablar("Bajando el volumen.")
-            return True
-
-        elif "silencia" in comando or "mute" in comando:
-            keyboard.send("volume mute")
-            self.hablar("Audio silenciado.")
-            return False
-
-        elif "pausa" in comando or "reproduce" in comando or "play" in comando:
-            keyboard.send("play/pause media")
-            self.hablar("Listo.")
-            return False
-
-        elif "apágate" in comando or "cerrar asistente" in comando or "descansa" in comando:
-            self.hablar("Sistemas apagados. Nos vemos luego.")
-            self.cerrar_app()
-            return False
-
-        # --- IA con memoria ---
-        else:
-            respuesta = self.consultar_ia(comando_original)
-            self.hablar(respuesta)
-            return True
+                self.speedtest_fase = "SUBIDA"
+                data, t2 = b"0" * 4_000_000, time.perf_counter()
+                with urllib.request.urlopen(urllib.request.Request("https://speed.cloudflare.com/__up", data=data, method="POST", headers={"User-Agent": "Kira", "Content-Type": "application/octet-stream"}), timeout=15) as r:
+                    r.read()
+                self.speedtest_up = (len(data) * 8) / (max(time.perf_counter() - t2, 0.05) * 1e6)
+                self.speedtest_valor = self.speedtest_up
+                self.speedtest_fase = "LISTO"
+                self.cambiar_estado("speedtest", f"↓ {self.speedtest_down:.1f} | ↑ {self.speedtest_up:.1f} Mbps | {self.speedtest_ping} ms")
+                time.sleep(2)
+                self.hablar(f"Ping {self.speedtest_ping} milisegundos, {self.speedtest_down:.1f} megas de bajada y {self.speedtest_up:.1f} de subida.")
+            except Exception:
+                self.hablar("No pude medir la velocidad.")
+            finally:
+                self.speedtest_activo = False
+                self.cambiar_estado("reposo")
+        threading.Thread(target=run, daemon=True).start()
 
 if __name__ == "__main__":
     root = tk.Tk()
-    app = KiraApp(root)
+    KiraApp(root)
     root.mainloop()
