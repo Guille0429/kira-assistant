@@ -1,4 +1,6 @@
 import os
+import io
+import gc
 import json
 import time
 import socket
@@ -6,6 +8,8 @@ import datetime
 import subprocess
 import psutil
 import keyboard
+import mss
+from PIL import Image
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
@@ -45,7 +49,7 @@ def guardar_memoria(mem):
         json.dump(mem, f, indent=4, ensure_ascii=False)
 
 # ==============================================================================
-# HERRAMIENTAS (Function Calling) - Kira decide sola cuándo y cómo usarlas
+# HERRAMIENTAS (Function Calling)
 # ==============================================================================
 
 def ejecutar_comando_windows(comando: str) -> str:
@@ -55,8 +59,12 @@ def ejecutar_comando_windows(comando: str) -> str:
     Ejemplos:
       - Cerrar Fortnite: taskkill /F /IM FortniteClient-Win64-Shipping.exe /T
       - Abrir Steam: start steam://open/main
-      - Abrir YouTube: start https://www.youtube.com
+      - Abrir YouTube Music: start https://music.youtube.com
     """
+    cmd_low = comando.lower()
+    if any(p in cmd_low for p in ("shutdown", "stop-computer", "restart-computer")):
+        return "Seguridad: No ejecutes comandos de apagado desde aquí. Si el usuario quiere apagar el computador, confirma primero."
+
     try:
         res = subprocess.run(
             comando, shell=True, capture_output=True, text=True, timeout=12,
@@ -156,6 +164,57 @@ def leer_memoria_usuario() -> str:
     """Lee las preferencias, trato y notas guardadas del usuario."""
     return json.dumps(cargar_memoria(), ensure_ascii=False)
 
+def ver_pantalla(pregunta: str) -> str:
+    """
+    Toma una captura temporal de la pantalla en RAM (comprimida a JPEG ligero),
+    la envía a Gemini para responder la pregunta y la elimina de la memoria de inmediato.
+    Úsala cuando el usuario pida leer algo en pantalla, ver un resultado (ej. Fast.com),
+    identificar una pestaña o revisar un error visible.
+    """
+    if not API_KEY:
+        return "Falta tu GEMINI_API_KEY en el archivo .env."
+
+    img = None
+    buf = None
+    imagen_bytes = None
+    try:
+        with mss.mss() as sct:
+            monitor = sct.monitors[1]
+            raw = sct.grab(monitor)
+            img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+
+        img.thumbnail((1280, 720))
+
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=75, optimize=True)
+        imagen_bytes = buf.getvalue()
+
+        img.close()
+        buf.close()
+        del img, buf
+        img, buf = None, None
+
+        temp_client = genai.Client(api_key=API_KEY)
+        resp = temp_client.models.generate_content(
+            model="gemini-3.1-flash-lite",
+            contents=[
+                types.Part.from_bytes(data=imagen_bytes, mime_type="image/jpeg"),
+                f"Responde en español de forma muy breve y directa (sin Markdown ni emojis) a esto: {pregunta}",
+            ],
+        )
+        return (resp.text or "No logré distinguir nada claro en la pantalla.").strip()
+    except Exception as e:
+        return f"No pude analizar la pantalla: {str(e)[:100]}"
+    finally:
+        if img is not None:
+            try: img.close()
+            except Exception: pass
+        if buf is not None:
+            try: buf.close()
+            except Exception: pass
+        del img, buf, imagen_bytes
+        gc.collect()
+
 # ==============================================================================
 # CLASE DEL CEREBRO (Gemini + Function Calling automático)
 # ==============================================================================
@@ -169,6 +228,7 @@ class KiraBrain:
             estado_del_pc,
             guardar_memoria_usuario,
             leer_memoria_usuario,
+            ver_pantalla,
         ]
         self.chat = self._crear_chat()
 
@@ -186,7 +246,12 @@ class KiraBrain:
             "Habla siempre en femenino cuando te refieras a ti misma ('estoy lista', 'conectada'). "
             f"{regla} "
             "Tienes herramientas para controlar Windows, G-Helper (modos silencio/equilibrio/turbo y color del teclado), "
-            "ver el estado del PC y guardar/leer tu memoria. Úsalas siempre que sea necesario sin pedir permiso. "
+            "ver el estado del PC, ver la pantalla en RAM y guardar/leer tu memoria. Úsalas siempre que sea necesario sin pedir permiso. "
+            "Para controlar música (play/pausa/siguiente), usa PowerShell/keyboard con la tecla 'play/pause media' "
+            "y para YouTube Music abre directamente 'start https://music.youtube.com'. "
+            "REGLA DE SEGURIDAD CRÍTICA: Si el usuario dice 'apágate', 'ciérrate' o 'descansa', "
+            "se refiere a cerrar tu programa (Kira), NUNCA a apagar el computador. "
+            "Solo puedes hablar de apagar o hibernar el computador si el usuario dice explícitamente 'apaga el computador' o 'apagar el PC'. "
             "Responde en máximo 2 oraciones cortas, sin Markdown ni emojis porque se leerá en voz alta."
         )
 

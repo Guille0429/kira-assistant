@@ -19,8 +19,6 @@ import pygame
 
 from kira_core import KiraBrain
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-AUDIO_TEMP = os.path.join(BASE_DIR, "kira_voz_temp.mp3")
 VOZ_NEURAL = "es-MX-DaliaNeural"
 GANANCIA_VOZ = 3.4
 UMBRAL_MINIMO = 60
@@ -35,6 +33,7 @@ COLORES = {
     "speedtest": ("#38bdf8", "#0284c7", "TEST DE VELOCIDAD"),
 }
 BG_COLOR = "#060913"
+
 
 class KiraApp:
     def __init__(self, root):
@@ -183,15 +182,23 @@ class KiraApp:
         h = datetime.datetime.now().hour
         saludo = "Buenos días" if 5 <= h < 12 else ("Buenas tardes" if 12 <= h < 19 else "Buenas noches")
         if self.brain.hay_internet():
-            self.hablar(f"{saludo}. Sistemas en línea y lista. ¿En qué te ayudo hoy?")
+            self.hablar(f"{saludo}. Sistemas en línea y lista. ¿En qué te ayudo hoy?", volver=False)
+            threading.Thread(target=self._bucle_escucha, daemon=True).start()
+            self._sesion(orden="", ya_saludo=True)
         else:
             self.hablar(f"{saludo}. Sistemas en línea, pero sin internet.")
-        threading.Thread(target=self._bucle_escucha, daemon=True).start()
+            threading.Thread(target=self._bucle_escucha, daemon=True).start()
 
-    async def _tts(self, texto):
+    async def _tts_ram(self, texto):
         h = datetime.datetime.now().hour
-        rate = "-3%" if (h >= 22 or h < 6) else "+2%"
-        await edge_tts.Communicate(texto, VOZ_NEURAL, rate=rate).save(AUDIO_TEMP)
+        rate = "-2%" if (h >= 22 or h < 6) else "+6%"
+        communicate = edge_tts.Communicate(texto, VOZ_NEURAL, rate=rate)
+        buf = io.BytesIO()
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                buf.write(chunk["data"])
+        buf.seek(0)
+        return buf
 
     def hablar(self, texto, volver=True):
         if not texto:
@@ -200,22 +207,25 @@ class KiraApp:
         self.cambiar_estado("hablando", texto)
         self.detener_voz = False
         with self.voz_lock:
+            audio_buf = None
             try:
                 if pygame.mixer.music.get_busy():
                     pygame.mixer.music.stop()
                 pygame.mixer.music.unload()
-                asyncio.run(self._tts(texto))
-                pygame.mixer.music.load(AUDIO_TEMP)
+                audio_buf = asyncio.run(self._tts_ram(texto))
+                pygame.mixer.music.load(audio_buf, "mp3")
                 pygame.mixer.music.play()
                 while pygame.mixer.music.get_busy() and not self.detener_voz:
-                    time.sleep(0.04)
+                    time.sleep(0.03)
                 pygame.mixer.music.stop()
                 pygame.mixer.music.unload()
             finally:
+                if audio_buf is not None:
+                    audio_buf.close()
                 if volver and not self.ocupado:
                     self.cambiar_estado("reposo", "Di 'Kira' o presiona F8.")
 
-    def _grabar(self, max_seg=5, corte=0.6):
+    def _grabar(self, max_seg=5, corte=0.45):
         bloque = 960
         pre, chunks = deque(maxlen=6), []
         hablo, sil = False, 0
@@ -248,16 +258,19 @@ class KiraApp:
         buf.seek(0)
         r = sr.Recognizer()
         with sr.AudioFile(buf) as src:
-            try: return r.recognize_google(r.record(src), language="es-CO")
-            except Exception: return ""
+            try:
+                return r.recognize_google(r.record(src), language="es-CO")
+            except Exception:
+                return ""
 
     def _bucle_escucha(self):
         claves = ("kira", "quira", "kiera", "cira", "tira", "gira", "sira")
         while self.escucha_activa:
             if self.ocupado or self.speedtest_activo:
                 sd.sleep(100); continue
-            a = self._grabar(max_seg=4, corte=0.55)
-            if a is None: continue
+            a = self._grabar(max_seg=4, corte=0.42)
+            if a is None:
+                continue
             t = self._transcribir(a).lower()
             clave = next((c for c in claves if c in t), None)
             if clave:
@@ -266,31 +279,38 @@ class KiraApp:
 
     def activar_manual(self):
         if self.estado == "hablando":
-            self.detener_voz = True; return
+            self.detener_voz = True
+            return
         if not self.ocupado and not self.speedtest_activo:
             threading.Thread(target=self._sesion, args=("",), daemon=True).start()
 
-    def _sesion(self, orden=""):
+    def _sesion(self, orden="", ya_saludo=False):
         self.ocupado = True
         try:
-            if not orden:
+            if not orden and not ya_saludo:
                 self.alternar_visibilidad(True)
                 self.hablar("Te escucho, ¿qué necesitas?", volver=False)
             while self.escucha_activa:
                 if not orden:
                     self.cambiar_estado("escuchando", "Espero tu respuesta..." if self.ultima_fue_pregunta else "Te escucho...")
-                    a = self._grabar(max_seg=12 if self.ultima_fue_pregunta else 6, corte=0.7)
-                    if a is None: break
+                    a = self._grabar(max_seg=12 if self.ultima_fue_pregunta else 6, corte=0.45)
+                    if a is None:
+                        break
                     self.cambiar_estado("pensando", "Entendiendo...")
                     orden = self._transcribir(a)
-                    if not orden: break
+                    if not orden:
+                        break
                 low = orden.lower()
                 if any(p in low for p in ("chao", "adiós", "adios", "gracias", "nada más")):
-                    self.hablar("Con gusto, aquí estoy.", volver=False); break
+                    self.hablar("Con gusto, aquí estoy.", volver=False)
+                    break
                 if any(p in low for p in ("escóndete", "ocúltate", "minimiza", "no estorbes")):
-                    self.hablar("Me oculto.", volver=False); self.alternar_visibilidad(False); break
+                    self.hablar("Me oculto.", volver=False)
+                    self.alternar_visibilidad(False)
+                    break
                 if any(p in low for p in ("mide el internet", "velocidad de internet", "test de velocidad", "speedtest")):
-                    self._speedtest(); break
+                    self._speedtest()
+                    break
                 resp = self.brain.preguntar(orden)
                 self.hablar(resp, volver=False)
                 orden = ""
@@ -303,6 +323,7 @@ class KiraApp:
     def _speedtest(self):
         self.speedtest_activo = True
         self.hablar("Iniciando velocímetro.", volver=False)
+
         def run():
             try:
                 self.speedtest_fase, self.speedtest_valor = "PING", 0.0
@@ -336,7 +357,9 @@ class KiraApp:
             finally:
                 self.speedtest_activo = False
                 self.cambiar_estado("reposo")
+
         threading.Thread(target=run, daemon=True).start()
+
 
 if __name__ == "__main__":
     root = tk.Tk()
